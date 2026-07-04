@@ -464,3 +464,123 @@ def test_auto_summary_respects_global_turn_limit() -> None:
 
     called_ids = [c.kwargs["employee_id"] for c in gen.call_args_list]
     assert "opc-chief-of-staff" not in called_ids
+
+
+# --- Cancellation: trace hygiene + terminal status ---------------------------
+
+
+def _capture_events() -> tuple[Any, list[str]]:
+    """Return (emit_fn, event_types) — event_types accumulates emitted types."""
+    event_types: list[str] = []
+
+    def _emit(event_type: str, message: str, metadata: dict[str, str] | None = None) -> None:
+        event_types.append(event_type)
+
+    return _emit, event_types
+
+
+def test_no_phantom_summary_after_cancellation() -> None:
+    from app.orchestration.cancellation import CancellationToken
+
+    token = CancellationToken("thread-cancel")
+    plan = _make_plan([
+        _phase("p1", "opc-product-lead", ["opc-engineering-lead"]),
+        _phase("p2", "opc-engineering-lead"),
+    ])
+
+    # Cancel the run the moment the first reply is generated (simulates /reset
+    # or /end arriving mid-discussion).
+    call_counts: dict[str, int] = {}
+
+    def _generate(*, employee_id: str, **kwargs: Any) -> MagicMock:
+        call_counts[employee_id] = call_counts.get(employee_id, 0) + 1
+        token.cancel("reset_command")
+        result = MagicMock()
+        result.reply_text = "Working on it."
+        result.phase_complete = None
+        return result
+
+    emit_fn, events = _capture_events()
+    orch = PhaseOrchestrator(
+        plan=plan,
+        global_turn_limit=40,
+        initial_visible_turn_count=1,
+        generate_reply_fn=MagicMock(side_effect=_generate),
+        send_message_fn=_make_send_message(),
+        source_reply_text="Framing.",
+        valid_employee_ids={"opc-product-lead", "opc-engineering-lead", "opc-chief-of-staff"},
+        source_employee_id="opc-chief-of-staff",
+        emit_trace_event=emit_fn,
+        cancellation_token=token,
+    )
+    result = orch.run()
+
+    assert result["cancelled"] is True
+    # No auto-summary phase must be appended after cancellation.
+    assert "auto_summary_phase" not in events
+    # The chief-of-staff summary lead must never have been invoked.
+    assert "opc-chief-of-staff" not in call_counts
+
+
+def test_cancelled_phase_not_marked_completed() -> None:
+    from app.orchestration.cancellation import CancellationToken
+
+    token = CancellationToken("thread-cancel-2")
+    plan = _make_plan([_phase("p1", "opc-product-lead", ["opc-engineering-lead"])])
+
+    def _generate(*, employee_id: str, **kwargs: Any) -> MagicMock:
+        token.cancel("end_command")
+        result = MagicMock()
+        result.reply_text = "Partial."
+        result.phase_complete = None
+        return result
+
+    orch = PhaseOrchestrator(
+        plan=plan,
+        global_turn_limit=40,
+        initial_visible_turn_count=1,
+        generate_reply_fn=MagicMock(side_effect=_generate),
+        send_message_fn=_make_send_message(),
+        source_reply_text="Framing.",
+        valid_employee_ids={"opc-product-lead", "opc-engineering-lead"},
+        cancellation_token=token,
+    )
+    orch.run()
+
+    assert plan.phases[0].status == PhaseStatus.CANCELLED
+    assert plan.phases[0].status != PhaseStatus.COMPLETED
+
+
+def test_normal_completion_still_appends_summary_with_token_present() -> None:
+    """A non-cancelled token must not suppress the auto-summary path."""
+    from app.orchestration.cancellation import CancellationToken
+
+    token = CancellationToken("thread-normal")  # never cancelled
+    plan = _make_plan([
+        _phase("p1", "opc-product-lead"),
+        _phase("p2", "opc-engineering-lead"),
+    ])
+    gen = _make_generate_reply({
+        "opc-product-lead": ["Done.\nPHASE_COMPLETE: yes"],
+        "opc-engineering-lead": ["Built.\nPHASE_COMPLETE: yes"],
+        "opc-chief-of-staff": ["Summary conclusions.\nPHASE_COMPLETE: yes"],
+    })
+    emit_fn, events = _capture_events()
+    orch = PhaseOrchestrator(
+        plan=plan,
+        global_turn_limit=40,
+        initial_visible_turn_count=1,
+        generate_reply_fn=gen,
+        send_message_fn=_make_send_message(),
+        source_reply_text="Framing.",
+        valid_employee_ids={"opc-product-lead", "opc-engineering-lead", "opc-chief-of-staff"},
+        source_employee_id="opc-chief-of-staff",
+        emit_trace_event=emit_fn,
+        cancellation_token=token,
+    )
+    result = orch.run()
+
+    assert result["cancelled"] is False
+    assert "auto_summary_phase" in events
+    called_ids = [c.kwargs["employee_id"] for c in gen.call_args_list]
+    assert called_ids[-1] == "opc-chief-of-staff"

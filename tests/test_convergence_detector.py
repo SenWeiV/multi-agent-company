@@ -134,6 +134,7 @@ class TestOrchestratorConvergenceIntegration:
         def _gen(*, employee_id: str, **kwargs) -> MagicMock:
             call_count["n"] += 1
             result = MagicMock()
+            result.phase_complete = None
             result.reply_text = f"第{call_count['n']}轮: {base}"
             return result
 
@@ -182,6 +183,7 @@ class TestOrchestratorConvergenceIntegration:
             call_idx["n"] += 1
             contexts_seen.append(phase_context)
             result = MagicMock()
+            result.phase_complete = None
             # Vary content slightly so Jaccard stays between suggest and force thresholds
             if call_idx["n"] == 1:
                 result.reply_text = f"从产品角度看，{base}这需要深入分析。"
@@ -236,6 +238,7 @@ class TestOrchestratorConvergenceIntegration:
         def _gen(*, employee_id: str, **kwargs) -> MagicMock:
             call_count["n"] += 1
             result = MagicMock()
+            result.phase_complete = None
             # Lead declares PHASE_COMPLETE on their second turn (call 3)
             if employee_id == "lead" and call_count["n"] >= 3:
                 result.reply_text = f"{base}\nPHASE_COMPLETE: yes"

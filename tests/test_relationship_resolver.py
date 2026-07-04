@@ -143,6 +143,7 @@ class TestOrchestratorIntegration:
         def _gen(*, employee_id: str, **kwargs) -> MagicMock:
             call_order.append(employee_id)
             result = MagicMock()
+            result.phase_complete = None
             if employee_id == "chief-of-staff" and len([x for x in call_order if x == "chief-of-staff"]) >= 2:
                 result.reply_text = "Done.\nPHASE_COMPLETE: yes"
             else:
@@ -194,6 +195,7 @@ class TestOrchestratorIntegration:
         def _gen(*, employee_id: str, **kwargs) -> MagicMock:
             call_order.append(employee_id)
             result = MagicMock()
+            result.phase_complete = None
             if employee_id == "chief-of-staff" and len([x for x in call_order if x == "chief-of-staff"]) >= 2:
                 result.reply_text = "Done.\nPHASE_COMPLETE: yes"
             else:

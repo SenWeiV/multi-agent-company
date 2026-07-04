@@ -16,6 +16,7 @@ class PhaseStatus(str, Enum):
     ACTIVE = "active"
     COMPLETED = "completed"
     SKIPPED = "skipped"
+    CANCELLED = "cancelled"
 
 
 class PhaseParticipant(BaseModel):

@@ -92,6 +92,17 @@ class PhaseOrchestrator:
                 continue
             self._execute_phase(phase)
 
+        # A cancelled run must not append an auto-summary phase: doing so emits
+        # phantom trace events (auto_summary_phase / phase_started) for work the
+        # user explicitly stopped. Guard here (and in _maybe_auto_summary as a
+        # safety net) so cancellation leaves a clean trace.
+        if self._is_cancelled():
+            return {
+                "reply_count": self.reply_count,
+                "reply_errors": self.reply_errors,
+                "cancelled": True,
+            }
+
         self._maybe_auto_summary()
 
         return {
@@ -334,6 +345,13 @@ class PhaseOrchestrator:
                             # Inject convergence hint instead of forcing
                             prior_context += "\n\n=== 收敛提示 ===\n系统检测到讨论已趋于收敛，请尽快完成并声明 PHASE_COMPLETE: yes。"
 
+        if self._is_cancelled():
+            # Cancellation is a non-completion terminal state. The phase_cancelled
+            # event was already emitted inside the turn loop; do not mark the phase
+            # COMPLETED and do not append a carry-over summary for stopped work.
+            phase.status = PhaseStatus.CANCELLED
+            return
+
         phase.status = PhaseStatus.COMPLETED
         self._phase_summaries.append(self._summarize_phase(phase, turn_records))
         if not completed_by_signal:
@@ -462,6 +480,8 @@ class PhaseOrchestrator:
         return "\n\n".join(self._phase_summaries)
 
     def _maybe_auto_summary(self) -> None:
+        if self._is_cancelled():
+            return
         if not self._source_employee_id:
             return
         if self._source_employee_id not in self._valid_employee_ids:

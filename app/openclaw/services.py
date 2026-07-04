@@ -71,6 +71,26 @@ SANDBOX_PROFILE_BY_DEPARTMENT: dict[str, str] = {
 logger = logging.getLogger(__name__)
 
 
+# Static Quick ACK fallbacks, keyed by employee_id (role). Used when the
+# provider-direct ACK call fails/times out so an agent still greets the user
+# before its main turn. Kept short (<= ~15 chars) to match the live prompt.
+_STATIC_ACK_TEMPLATES: dict[str, str] = {
+    "chief-of-staff": "收到，我来统筹安排。",
+    "product-lead": "收到，我来梳理产品需求。",
+    "research-lead": "收到，我来做调研分析。",
+    "delivery-lead": "收到，我来推进交付。",
+    "design-lead": "收到，我来看设计方案。",
+    "engineering-lead": "收到，我来分析技术方案。",
+    "quality-lead": "收到，我来做质量把关。",
+}
+_GENERIC_STATIC_ACK = "收到，正在处理。"
+
+
+def _static_ack_for(employee_id: str) -> str:
+    """Resolve a non-empty static ACK for an employee/role, always succeeding."""
+    return _STATIC_ACK_TEMPLATES.get(employee_id, _GENERIC_STATIC_ACK)
+
+
 class OpenClawConfigService:
     def __init__(self) -> None:
         self._config: OpenClawRuntimeConfig | None = None
@@ -1168,11 +1188,16 @@ class OpenClawGatewayAdapter:
             with urlopen(request, timeout=15) as response:
                 response_payload = json.loads(response.read().decode("utf-8"))
             ack_text = self._extract_chat_content(response_payload)
-            logger.info("Quick ACK generated for %s: %s", employee_id, ack_text[:30] if ack_text else "(empty)")
-            return ack_text
+            if ack_text and ack_text.strip():
+                logger.info("Quick ACK generated for %s: %s", employee_id, ack_text[:30])
+                return ack_text
+            # Provider returned empty content: fall back to a static template
+            # so the agent still greets before its main turn.
+            logger.warning("Quick ACK empty for %s; using static fallback", employee_id)
+            return _static_ack_for(employee_id)
         except Exception as exc:
-            logger.warning("Quick ACK generation failed for %s: %s (best-effort)", employee_id, str(exc)[:100])
-            return None
+            logger.warning("Quick ACK generation failed for %s: %s (using static fallback)", employee_id, str(exc)[:100])
+            return _static_ack_for(employee_id)
 
     def infer_visible_handoff_targets(
         self,

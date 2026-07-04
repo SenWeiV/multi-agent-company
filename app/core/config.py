@@ -46,6 +46,12 @@ class Settings(BaseSettings):
     feishu_quick_ack_enabled: bool = True
     feishu_quick_ack_max_tokens: int = 120
     feishu_auto_clear_session_on_source: bool = True
+    # When True, the HTTP /events webhook schedules processing in the background
+    # and returns 200 immediately (fire-and-forget) so Feishu's ack timeout is
+    # never exceeded by long phase discussions. Default False keeps the
+    # synchronous response body that the HTTP test path relies on. Production
+    # uses the long-connection path (handle_payload) and is unaffected either way.
+    feishu_webhook_async_enabled: bool = False
 
     model_config = SettingsConfigDict(
         env_file=".env",

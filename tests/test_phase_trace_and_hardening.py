@@ -56,6 +56,7 @@ def _make_generate_reply(replies: dict[str, list[str]]) -> Any:
         result.model_ref = "test"
         result.session_key = f"session:{employee_id}"
         result.error_detail = None
+        result.phase_complete = None
         return result
 
     mock = MagicMock(side_effect=_generate)
@@ -192,7 +193,8 @@ def test_phase_forced_completion_event() -> None:
     forced = [e for e in trace_events if e["type"] == "phase_forced_completion"]
     assert len(forced) == 1
     assert forced[0]["metadata"]["phase_id"] == "p1"
-    assert forced[0]["metadata"]["turns_used"] == "2"
+    # 2 initial turns + 5 extension turns (lead never declares PHASE_COMPLETE).
+    assert forced[0]["metadata"]["turns_used"] == "7"
 
 
 def test_multi_phase_trace_events() -> None:

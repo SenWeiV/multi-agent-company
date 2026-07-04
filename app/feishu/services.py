@@ -1640,6 +1640,13 @@ class FeishuSurfaceAdapterService:
                 dispatch_mode="command_end", detail="No active thread to end.",
             )
 
+        # Cancel any active phase discussion so /end stops further API calls,
+        # mirroring /reset. Idempotent if no run is active.
+        registry = get_active_run_registry()
+        if registry.cancel(thread.thread_id, reason="end_command"):
+            logger.info("[%s] /end: cancelled active phase discussion for thread %s", binding.virtual_employee, thread.thread_id)
+        get_opinion_queue().clear(thread.thread_id)
+
         self._conversation.end_thread(thread.thread_id)
 
         self.send_text_message(
@@ -2006,32 +2013,34 @@ class FeishuSurfaceAdapterService:
                 _cancellation_token = get_active_run_registry().register(
                     intake_result_thread_id, runtrace_ref
                 )
+                try:
+                    def _phase_drain_opinions() -> list[tuple[str, str]]:
+                        return get_opinion_queue().drain(intake_result_thread_id)
 
-                def _phase_drain_opinions() -> list[tuple[str, str]]:
-                    return get_opinion_queue().drain(intake_result_thread_id)
-
-                orchestrator = PhaseOrchestrator(
-                    plan=plan,
-                    global_turn_limit=limit,
-                    initial_visible_turn_count=visible_turn_count,
-                    generate_reply_fn=_phase_generate_reply,
-                    send_message_fn=_phase_send_message,
-                    source_reply_text=source_reply_text,
-                    valid_employee_ids=all_employee_ids,
-                    source_employee_id=source_employee_id,
-                    emit_trace_event=_phase_emit_trace_event,
-                    relationship_resolver=RelationshipResolver(COLLABORATION_EDGES, ROUTING_RULES),
-                    convergence_detector=ConvergenceDetector(),
-                    quick_ack_fn=_phase_quick_ack,
-                    cancellation_token=_cancellation_token,
-                    drain_opinions_fn=_phase_drain_opinions,
-                )
-                phase_result = orchestrator.run()
-                logger.info(
-                    "PhaseOrchestrator finished: reply_count=%d, errors=%d",
-                    phase_result.get("reply_count", 0), len(phase_result.get("reply_errors", [])),
-                )
-                return phase_result
+                    orchestrator = PhaseOrchestrator(
+                        plan=plan,
+                        global_turn_limit=limit,
+                        initial_visible_turn_count=visible_turn_count,
+                        generate_reply_fn=_phase_generate_reply,
+                        send_message_fn=_phase_send_message,
+                        source_reply_text=source_reply_text,
+                        valid_employee_ids=all_employee_ids,
+                        source_employee_id=source_employee_id,
+                        emit_trace_event=_phase_emit_trace_event,
+                        relationship_resolver=RelationshipResolver(COLLABORATION_EDGES, ROUTING_RULES),
+                        convergence_detector=ConvergenceDetector(),
+                        quick_ack_fn=_phase_quick_ack,
+                        cancellation_token=_cancellation_token,
+                        drain_opinions_fn=_phase_drain_opinions,
+                    )
+                    phase_result = orchestrator.run()
+                    logger.info(
+                        "PhaseOrchestrator finished: reply_count=%d, errors=%d",
+                        phase_result.get("reply_count", 0), len(phase_result.get("reply_errors", [])),
+                    )
+                    return phase_result
+                finally:
+                    get_active_run_registry().unregister(intake_result_thread_id)
 
         if get_settings().feishu_phase_discussion_enabled:
             logger.info("Phase discussion fallback to sequential handoff queue")

@@ -37,8 +37,8 @@ V1.8.4 的三个功能以未提交 WIP 落地，经 5 路并行审查智能体 +
 **D4: ACK fallback 用按角色静态模板字典 + 通用兜底。**
 在 `generate_quick_ack` 的 `except` 分支返回 `_STATIC_ACK_TEMPLATES.get(role, 通用兜底)`，而非 `None`。角色映射复用现有 employee→role 解析。
 
-**D5: webhook fire-and-forget 用 `asyncio.create_task` 后台执行，立即返回 200。**
-去掉 `await`，用 `asyncio.create_task(asyncio.to_thread(handle_callback, ...))`，`url_verification` 仍同步返回。因生产走长连接，此项列为可选/末位。
+**D5: webhook fire-and-forget 用 `asyncio.create_task` 后台执行，立即返回 200 —— 但用 config flag `feishu_webhook_async_enabled` 门控，默认 false。**
+异步模式下 `asyncio.create_task(asyncio.to_thread(handle_callback, ...))` + 立即返回 `{"status":"accepted"}`，`url_verification` 仍同步返回，后台 task 保留强引用防 GC 并在内部 `try/except` 吞异常。默认关闭是因为：生产走长连接（`handle_payload`），HTTP `/events` 是备用/测试路径，且现有 30 个 HTTP 测试依赖同步响应体（`thread_id`/`work_ticket_id` 等）。默认保留同步行为、按需开启异步，兼顾"不回归测试"与"提供 ack 超时逃生阀"。
 
 ## Risks / Trade-offs
 
@@ -63,3 +63,7 @@ V1.8.4 的三个功能以未提交 WIP 落地，经 5 路并行审查智能体 +
 
 - `InMemoryModelStore` 无锁的 check-then-save（TOCTOU）去重问题，是否在本 change 处理，还是留到 webhook 路径正式启用时？（倾向留到后续，因生产走长连接单进程 `handle_payload`。）
 - 扩展模式（extension mode）硬编码只让 lead 发言，导致 opinion 指向非 lead 会丢 —— 属于功能 2 的设计缺陷，是否纳入本止血范围？（倾向记录但不在本 change 修，因它是功能完整性而非"回归/泄漏"类止血项。）
+- **范围外的既有失败（非本 change 引入，clean main 9e66529 即存在）**，见 tasks.md 第 10 节：
+  - `test_feishu_api.py` 6 例：WIP 已把 source-turn 的正文+follow-up 合并为单条发送（`combined_reply`），但这些测试仍断言 `reply_count==3`/分条。是 WIP 行为变更遗留的 stale 测试，需在功能层面决策"合并发送 vs 分条发送"后再改测试或回滚行为。
+  - `test_runtime_api.py`（7 例，409 Conflict）、`test_openclaw_api.py::...provision_sync`、`test_command_intake.py::...checkpoint_restore`（`'restored'` 未在 `WorkTicketStatus` 枚举）：均为独立的既有 bug。
+  - `test_command_intake.py` / `test_memory_api.py` / `test_artifact_api.py` / `test_dead_letter_cleanup.py`：依赖 Postgres/MinIO 等外部 infra，本地无服务时挂起或失败。建议后续引入 `pytest-timeout` + infra fixture 门控（`state_store_backend=memory` 或 mark skip）。

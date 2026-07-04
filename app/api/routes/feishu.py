@@ -6,13 +6,28 @@ import logging
 from datetime import datetime
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from app.core.config import get_settings
 from app.feishu.models import FeishuSendMessageRequest
 from app.feishu.services import get_feishu_surface_adapter_service
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+# Hold references to fire-and-forget background tasks so the event loop does not
+# garbage-collect them mid-flight (asyncio only keeps weak refs to tasks).
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _process_callback_in_background(raw_body: bytes, headers: dict[str, str]) -> None:
+    """Run full webhook processing off the request path. Exceptions are logged,
+    never surfaced — the provider already received its 200."""
+    try:
+        get_feishu_surface_adapter_service().handle_callback(raw_body, headers)
+    except Exception:
+        logger.exception("Background Feishu callback processing failed")
 
 
 @router.post("/events")
@@ -29,9 +44,19 @@ async def receive_feishu_events(request: Request):
     if payload.get("type") == "url_verification":
         return {"challenge": payload.get("challenge")}
 
-    # Run the full message processing in a background thread to avoid
-    # blocking the event loop during phase discussions (which can take minutes).
-    # This allows /reset and /end webhooks to be processed concurrently.
+    # Fire-and-forget mode: acknowledge immediately and process in the background
+    # so Feishu's short ack timeout is never blocked by a minutes-long phase
+    # discussion. Off by default (production uses the long-connection path).
+    if get_settings().feishu_webhook_async_enabled:
+        task = asyncio.create_task(
+            asyncio.to_thread(_process_callback_in_background, raw_body, headers)
+        )
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+        return JSONResponse(status_code=200, content={"status": "accepted"})
+
+    # Synchronous mode: run processing in a worker thread but still wait for the
+    # result so callers (and the HTTP test path) get the full response body.
     try:
         result = await asyncio.to_thread(
             get_feishu_surface_adapter_service().handle_callback, raw_body, headers

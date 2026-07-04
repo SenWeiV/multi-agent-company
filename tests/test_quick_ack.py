@@ -73,7 +73,7 @@ class TestGenerateQuickAck:
 
     @patch("app.openclaw.services.get_settings")
     @patch("app.openclaw.services.urlopen")
-    def test_generate_quick_ack_timeout_returns_none(self, mock_urlopen: MagicMock, mock_settings: MagicMock) -> None:
+    def test_generate_quick_ack_timeout_falls_back_to_role_template(self, mock_urlopen: MagicMock, mock_settings: MagicMock) -> None:
         settings = MagicMock()
         settings.feishu_quick_ack_enabled = True
         settings.feishu_quick_ack_max_tokens = 80
@@ -83,16 +83,17 @@ class TestGenerateQuickAck:
 
         adapter = _adapter()
         result = adapter.generate_quick_ack(
-            employee_id="chief-of-staff",
+            employee_id="engineering-lead",
             user_message="test",
             surface="feishu_group",
             channel_id="oc_test",
         )
-        assert result is None
+        # On failure we now return a role-appropriate static template, never None.
+        assert result == "收到，我来分析技术方案。"
 
     @patch("app.openclaw.services.get_settings")
     @patch("app.openclaw.services.urlopen")
-    def test_generate_quick_ack_error_returns_none(self, mock_urlopen: MagicMock, mock_settings: MagicMock) -> None:
+    def test_generate_quick_ack_error_falls_back_to_role_template(self, mock_urlopen: MagicMock, mock_settings: MagicMock) -> None:
         settings = MagicMock()
         settings.feishu_quick_ack_enabled = True
         settings.feishu_quick_ack_max_tokens = 80
@@ -107,7 +108,53 @@ class TestGenerateQuickAck:
             surface="feishu_group",
             channel_id="oc_test",
         )
-        assert result is None
+        assert result == "收到，我来统筹安排。"
+
+    @patch("app.openclaw.services.get_settings")
+    @patch("app.openclaw.services.urlopen")
+    def test_generate_quick_ack_unknown_role_uses_generic_fallback(self, mock_urlopen: MagicMock, mock_settings: MagicMock) -> None:
+        settings = MagicMock()
+        settings.feishu_quick_ack_enabled = True
+        settings.feishu_quick_ack_max_tokens = 80
+        mock_settings.return_value = settings
+
+        mock_urlopen.side_effect = URLError("timeout")
+
+        adapter = _adapter()
+        result = adapter.generate_quick_ack(
+            employee_id="some-unknown-role",
+            user_message="test",
+            surface="feishu_group",
+            channel_id="oc_test",
+        )
+        assert result == "收到，正在处理。"
+        assert result  # never empty
+
+    @patch("app.openclaw.services.get_settings")
+    @patch("app.openclaw.services.urlopen")
+    def test_generate_quick_ack_empty_content_falls_back(self, mock_urlopen: MagicMock, mock_settings: MagicMock) -> None:
+        settings = MagicMock()
+        settings.feishu_quick_ack_enabled = True
+        settings.feishu_quick_ack_max_tokens = 80
+        mock_settings.return_value = settings
+
+        # _extract_chat_content raises on empty content -> except branch -> fallback.
+        response_body = json.dumps({"choices": [{"message": {"content": "  "}}]}).encode()
+        mock_response = MagicMock()
+        mock_response.read.return_value = response_body
+        mock_response.status = 200
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+        mock_urlopen.return_value = mock_response
+
+        adapter = _adapter()
+        result = adapter.generate_quick_ack(
+            employee_id="product-lead",
+            user_message="test",
+            surface="feishu_group",
+            channel_id="oc_test",
+        )
+        assert result == "收到，我来梳理产品需求。"
 
     @patch("app.openclaw.services.get_settings")
     @patch("app.openclaw.services.urlopen")
