@@ -2932,7 +2932,7 @@ def test_feishu_real_bot_event_uses_openclaw_dialogue_reply(monkeypatch) -> None
         def generate_reply(self, **kwargs):
             return OpenClawChatResult(
                 employee_id="product-lead",
-                model_ref="bailian/kimi-k2.5",
+                model_ref="deepseek/deepseek-v4-pro",
                 reply_text="这是 Product Lead 的 OpenClaw 风格回复。",
                 strategy="openclaw_live",
             )
@@ -2996,7 +2996,7 @@ def test_feishu_dm_can_emit_visible_follow_up_reply(monkeypatch) -> None:
             return OpenClawChatResult(
                 employee_id="chief-of-staff",
                 openclaw_agent_id="opc-chief-of-staff",
-                model_ref="bailian/kimi-k2.5",
+                model_ref="deepseek/deepseek-v4-pro",
                 reply_text="这是第一条回复。",
                 follow_up_texts=["这是第二条可见 follow-up。", "这是第三条可见 follow-up。"],
                 strategy="openclaw_gateway_live",

@@ -1,16 +1,20 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import uuid4
 
-_KNOWN_COMMANDS = {"new", "end", "status", "reset"}
+_KNOWN_COMMANDS = {"new", "end", "status", "reset", "inject"}
+
+_AT_MENTION_RE = re.compile(r"@([\w-]+)")
 
 
 @dataclass
 class ParsedCommand:
     command: str
     argument: str = ""
+    targets: list[str] = field(default_factory=list)
 
 
 def parse_feishu_command(text: str) -> ParsedCommand | None:
@@ -24,6 +28,11 @@ def parse_feishu_command(text: str) -> ParsedCommand | None:
         if cmd == "new" and lowered.startswith("/new "):
             argument = stripped[5:].strip()
             return ParsedCommand(command="new", argument=argument)
+        if cmd == "inject" and lowered.startswith("/inject "):
+            raw_arg = stripped[8:].strip()
+            targets = _AT_MENTION_RE.findall(raw_arg)
+            body = _AT_MENTION_RE.sub("", raw_arg).strip()
+            return ParsedCommand(command="inject", argument=body, targets=targets)
     return None
 
 

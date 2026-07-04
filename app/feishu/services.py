@@ -43,6 +43,8 @@ from app.feishu.models import (
 )
 from app.openclaw.models import OpenClawChatResult, OpenClawCollaborationContext, OpenClawHandoffContext
 from app.openclaw.services import get_openclaw_dialogue_service
+from app.orchestration.cancellation import get_active_run_registry
+from app.orchestration.opinion_queue import get_opinion_queue
 from app.persona.services import get_employee_pack_compiler
 from app.store import ModelStore, build_model_store
 
@@ -272,6 +274,20 @@ class FeishuSurfaceAdapterService:
                     app_id=app_id, chat_id=chat_id, surface=surface,
                     channel_id=channel_id, binding=binding,
                     source_message_id=message_id,
+                )
+            if parsed_cmd.command == "inject":
+                # Use event mentions to resolve target agents (feishu @ mentions)
+                inject_targets = self._resolve_target_agents(event)
+                # Extract body: remove /inject prefix and any @mention placeholders
+                inject_body = intent.split(None, 1)[1] if " " in intent else ""
+                import re
+                inject_body = re.sub(r"@\S+", "", inject_body).strip()
+                return self._handle_inject_command(
+                    app_id=app_id, chat_id=chat_id, surface=surface,
+                    channel_id=channel_id, binding=binding,
+                    source_message_id=message_id,
+                    targets=inject_targets,
+                    body=inject_body,
                 )
 
         command_mode = self._parse_control_command(intent)
@@ -964,7 +980,8 @@ class FeishuSurfaceAdapterService:
                     handoff_reason=dialogue_result.handoff_reason,
                     runtrace_ref=run_trace.runtrace_id,
                 )
-                reply_specs = [("auto_reply", dialogue_result.reply_text), *[("auto_follow_up", text) for text in follow_up_texts]]
+                combined_reply = "\n\n".join([dialogue_result.reply_text] + [t for t in follow_up_texts if t.strip()])
+                reply_specs = [("auto_reply", combined_reply)]
                 streamed_specs = self._expand_visible_reply_specs(reply_specs)
                 for index, (source_kind, reply_text) in enumerate(streamed_specs, start=1):
                     try:
@@ -1699,6 +1716,11 @@ class FeishuSurfaceAdapterService:
     ) -> FeishuWebhookResult:
         thread = self._conversation.find_thread_by_surface_channel(surface, channel_id)
         if thread is not None:
+            # Cancel any active phase discussion to stop further API calls
+            registry = get_active_run_registry()
+            if registry.cancel(thread.thread_id, reason="reset_command"):
+                logger.info("[%s] /reset: cancelled active phase discussion for thread %s", binding.virtual_employee, thread.thread_id)
+            get_opinion_queue().clear(thread.thread_id)
             self._conversation.end_thread(thread.thread_id)
 
         self._clear_gateway_sessions_for_channel(surface, channel_id)
@@ -1719,6 +1741,64 @@ class FeishuSurfaceAdapterService:
         return FeishuWebhookResult(
             status="processed", app_id=app_id, surface=surface,
             dispatch_mode="command_reset", detail="Channel reset by /reset command.",
+        )
+
+    def _handle_inject_command(
+        self,
+        *,
+        app_id: str,
+        chat_id: str,
+        surface: ConversationSurface,
+        channel_id: str,
+        binding: Any,
+        source_message_id: str = "",
+        targets: list[str],
+        body: str,
+    ) -> FeishuWebhookResult:
+        from app.orchestration.cancellation import get_active_run_registry
+        from app.orchestration.opinion_queue import get_opinion_queue
+
+        thread = self._conversation.find_thread_by_surface_channel(surface, channel_id)
+        if thread is None or not get_active_run_registry().is_active(thread.thread_id):
+            self.send_text_message(
+                FeishuSendMessageRequest(
+                    app_id=app_id, chat_id=chat_id,
+                    text="当前没有进行中的讨论，无法插入意见。请先发起一个话题。",
+                    source_kind="control_reply",
+                    idempotency_key=self._auto_reply_idempotency_key(
+                        app_id=app_id, message_id=source_message_id or f"inject-{chat_id}",
+                        source_kind="control_reply", ordinal=1, text="inject_no_active",
+                    ),
+                )
+            )
+            return FeishuWebhookResult(
+                status="processed", app_id=app_id, surface=surface,
+                dispatch_mode="command_inject", detail="No active discussion.",
+            )
+
+        opinion_queue = get_opinion_queue()
+        if targets:
+            for target_id in targets:
+                opinion_queue.push(thread.thread_id, target_id, body)
+        else:
+            opinion_queue.push(thread.thread_id, "*", body)
+
+        target_desc = ", ".join(f"@{t}" for t in targets) if targets else "所有参与者"
+        self.send_text_message(
+            FeishuSendMessageRequest(
+                app_id=app_id, chat_id=chat_id,
+                text=f"已插入意见（目标：{target_desc}），将在下一轮生效。",
+                source_kind="control_reply",
+                idempotency_key=self._auto_reply_idempotency_key(
+                    app_id=app_id, message_id=source_message_id or f"inject-{chat_id}",
+                    source_kind="control_reply", ordinal=1, text="inject_ok",
+                ),
+            )
+        )
+        logger.info("[%s] /inject command: targets=%s body=%s", binding.virtual_employee, targets, body[:50])
+        return FeishuWebhookResult(
+            status="processed", app_id=app_id, surface=surface,
+            dispatch_mode="command_inject", detail=f"Opinion injected for {target_desc}.",
         )
 
     def _clear_gateway_sessions_for_channel(self, surface: ConversationSurface, channel_id: str) -> None:
@@ -1920,6 +2000,16 @@ class FeishuSurfaceAdapterService:
                         logger.warning("Phase Quick ACK failed for %s (non-blocking)", employee_id)
                         return None
 
+                from app.orchestration.cancellation import get_active_run_registry
+                from app.orchestration.opinion_queue import get_opinion_queue
+
+                _cancellation_token = get_active_run_registry().register(
+                    intake_result_thread_id, runtrace_ref
+                )
+
+                def _phase_drain_opinions() -> list[tuple[str, str]]:
+                    return get_opinion_queue().drain(intake_result_thread_id)
+
                 orchestrator = PhaseOrchestrator(
                     plan=plan,
                     global_turn_limit=limit,
@@ -1933,6 +2023,8 @@ class FeishuSurfaceAdapterService:
                     relationship_resolver=RelationshipResolver(COLLABORATION_EDGES, ROUTING_RULES),
                     convergence_detector=ConvergenceDetector(),
                     quick_ack_fn=_phase_quick_ack,
+                    cancellation_token=_cancellation_token,
+                    drain_opinions_fn=_phase_drain_opinions,
                 )
                 phase_result = orchestrator.run()
                 logger.info(
@@ -2207,10 +2299,10 @@ class FeishuSurfaceAdapterService:
             reply_specs = []
             if handoff_intro:
                 reply_specs.append(("visible_handoff_notice", f"{handoff_intro} 原因：{reason_for_turn}"))
+            combined_handoff_reply = "\n\n".join([dialogue_result.reply_text] + [t for t in dialogue_result.follow_up_texts if t.strip()])
             reply_specs.extend(
                 [
-                    ("visible_handoff_reply", dialogue_result.reply_text),
-                    *[("visible_handoff_follow_up", text) for text in dialogue_result.follow_up_texts],
+                    ("visible_handoff_reply", combined_handoff_reply),
                 ]
             )
             streamed_specs = self._expand_visible_reply_specs(reply_specs)
@@ -3169,6 +3261,7 @@ class FeishuSurfaceAdapterService:
         current_app_id: str,
         candidate_employee_ids: list[str],
         allow_current_employee: bool = False,
+        topic_id: str | None = None,
     ) -> tuple[list[str], list[dict[str, Any]]]:
         dialogue_service = get_openclaw_dialogue_service()
         infer_method = getattr(dialogue_service, "infer_visible_handoff_targets", None)
@@ -3196,6 +3289,7 @@ class FeishuSurfaceAdapterService:
             conversation_history=history,
             candidate_employee_ids=candidate_employee_ids,
             allow_current_employee=allow_current_employee,
+            topic_id=topic_id,
         )
         target_ids = [candidate.employee_id for candidate in result.targets]
         candidates = [

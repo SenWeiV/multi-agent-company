@@ -334,6 +334,12 @@ class OpenClawWorkspaceCompiler:
                     + "\n".join(f"- Boundary: {item}" for item in pack.role_contract.role_boundaries[:3])
                     + "\n"
                     + "- Collaboration rule: only communicate in CEO-visible spaces or mirrored transcripts.\n"
+                    + "- Session rule: 每个新 topic/session 是独立任务请求。即使 MEMORY 中有相似的历史记录（包括已交付的项目），也必须作为全新任务重新执行，不得引用旧记录来跳过执行。\n"
+                    + (
+                        "- Execution boundary: 你是 Chief of Staff，只负责 intake framing 和组织协调。严禁自己执行技术任务（写代码、创建项目、执行命令）。技术工作必须通过 HANDOFF 交给对应的专业席位完成。你的回复中只包含 framing 分析和 HANDOFF 指令。\n"
+                        "- Routing rule: 不要调用 agents_list 或 sessions_send 来检查其他席位是否在线。所有席位（delivery-lead, product-lead, engineering-lead, design-lead, quality-lead, research-lead）始终可用。直接用 HANDOFF: employee-id 指令路由即可。\n"
+                        if pack.employee_id == "chief-of-staff" else ""
+                    )
                 ),
             ),
             OpenClawWorkspaceFile(
@@ -1132,16 +1138,17 @@ class OpenClawGatewayAdapter:
         messages = [
             {
                 "role": "system",
-                "content": "用一句话（15字以内）确认收到并说明你接下来要做什么。格式示例：'收到，我来做XX分析。' 不要复述用户消息，不要给实质内容。",
+                "content": "你只能回复一句话（15字以内），格式固定为：收到，我来做XX。不要输出任何其他内容。",
             },
             {"role": "user", "content": user_message},
         ]
 
         payload: dict[str, Any] = {
-            "model": provider_model.id,
+            "model": "deepseek-v4-flash",
             "messages": messages,
-            "max_tokens": settings.feishu_quick_ack_max_tokens,
+            "max_tokens": max(settings.feishu_quick_ack_max_tokens, 150),
             "temperature": 0.3,
+            "reasoning_effort": "low",
         }
         headers = {
             "Content-Type": "application/json; charset=utf-8",
@@ -1158,11 +1165,13 @@ class OpenClawGatewayAdapter:
             method="POST",
         )
         try:
-            with urlopen(request, timeout=10) as response:
+            with urlopen(request, timeout=15) as response:
                 response_payload = json.loads(response.read().decode("utf-8"))
-            return self._extract_chat_content(response_payload)
-        except Exception:
-            logger.warning("Quick ACK generation failed for %s (best-effort)", employee_id)
+            ack_text = self._extract_chat_content(response_payload)
+            logger.info("Quick ACK generated for %s: %s", employee_id, ack_text[:30] if ack_text else "(empty)")
+            return ack_text
+        except Exception as exc:
+            logger.warning("Quick ACK generation failed for %s: %s (best-effort)", employee_id, str(exc)[:100])
             return None
 
     def infer_visible_handoff_targets(
@@ -1175,12 +1184,13 @@ class OpenClawGatewayAdapter:
         conversation_history: str | None,
         candidate_employee_ids: list[str],
         allow_current_employee: bool = False,
+        topic_id: str | None = None,
     ) -> OpenClawSemanticHandoffResult:
         if not candidate_employee_ids:
             return OpenClawSemanticHandoffResult()
 
         agent_config, provider_config, provider_model = self._config_service.get_provider_for_agent(employee_id)
-        session_binding = self._provisioning_service.get_session_binding(employee_id, surface, channel_id)
+        session_binding = self._provisioning_service.get_session_binding(employee_id, surface, channel_id, topic_id=topic_id)
         inference_session = session_binding.model_copy(update={"session_key": f"{session_binding.session_key}:handoff-router"})
         whitelist = ", ".join(candidate_employee_ids)
         messages = [
@@ -1395,6 +1405,7 @@ class OpenClawGatewayAdapter:
             "messages": messages,
             "max_tokens": min(agent_config.max_tokens or 2048, 2048),
             "temperature": 0.55,
+            "stream": True,
         }
         headers = {
             "Content-Type": "application/json; charset=utf-8",
@@ -1411,14 +1422,11 @@ class OpenClawGatewayAdapter:
             headers=headers,
             method="POST",
         )
-        try:
-            with urlopen(request, timeout=settings.openclaw_gateway_timeout_seconds) as response:
-                response_payload = json.loads(response.read().decode("utf-8"))
-        except HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="ignore")
-            raise ValueError(f"OpenClaw native gateway request failed: {exc.code} {detail}") from exc
-
-        return self._extract_chat_content(response_payload)
+        return self._stream_with_heartbeat(
+            request,
+            max_idle_seconds=settings.openclaw_gateway_max_idle_seconds,
+            max_total_seconds=settings.openclaw_gateway_max_total_seconds,
+        )
 
     def _native_gateway_chat_url(self, base_url: str) -> str:
         normalized = base_url.rstrip("/")
@@ -1427,6 +1435,99 @@ class OpenClawGatewayAdapter:
         if normalized.endswith("/v1"):
             return f"{normalized}/chat/completions"
         return f"{normalized}/v1/chat/completions"
+
+    def _stream_with_heartbeat(
+        self,
+        request: Request,
+        *,
+        max_idle_seconds: int = 300,
+        max_total_seconds: int = 1800,
+    ) -> str:
+        """Stream SSE response with heartbeat detection.
+
+        Each received chunk resets the idle timer. If no data arrives for
+        max_idle_seconds, treat as stuck. Total wall-clock capped at max_total_seconds.
+        Falls back to non-streaming read if server doesn't return SSE format.
+        """
+        import time
+
+        start_time = time.monotonic()
+        try:
+            response = urlopen(request, timeout=max_idle_seconds)
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="ignore")
+            raise ValueError(f"OpenClaw gateway request failed: {exc.code} {detail}") from exc
+
+        # Check if response is actually SSE streaming
+        content_type = response.headers.get("Content-Type", "")
+        if "text/event-stream" not in content_type and "stream" not in content_type:
+            # Non-streaming response — read entire body with idle timeout
+            logger.info("Gateway returned non-streaming response (Content-Type: %s), reading full body", content_type)
+            try:
+                body = response.read().decode("utf-8")
+            finally:
+                response.close()
+            payload = json.loads(body)
+            return self._extract_chat_content(payload)
+
+        collected_content: list[str] = []
+        try:
+            last_data_time = time.monotonic()
+            buffer = b""
+            while True:
+                elapsed = time.monotonic() - start_time
+                if elapsed > max_total_seconds:
+                    logger.warning("Gateway streaming hit max_total_seconds=%d", max_total_seconds)
+                    break
+
+                idle = time.monotonic() - last_data_time
+                if idle > max_idle_seconds:
+                    logger.warning("Gateway streaming idle timeout=%ds", max_idle_seconds)
+                    break
+
+                # Read with socket timeout = max_idle_seconds
+                import select
+                try:
+                    ready, _, _ = select.select([response], [], [], min(30.0, max_idle_seconds - idle))
+                except (ValueError, OSError):
+                    break
+                if not ready:
+                    continue
+
+                chunk = response.read(4096)
+                if not chunk:
+                    break  # EOF — stream completed
+
+                last_data_time = time.monotonic()
+                buffer += chunk
+                # Process complete SSE lines
+                while b"\n" in buffer:
+                    line_bytes, buffer = buffer.split(b"\n", 1)
+                    line = line_bytes.decode("utf-8", errors="ignore").strip()
+                    if not line:
+                        continue
+                    if line == "data: [DONE]":
+                        buffer = b""
+                        break
+                    if line.startswith("data: "):
+                        try:
+                            event_data = json.loads(line[6:])
+                            delta = (((event_data.get("choices") or [{}])[0].get("delta") or {}).get("content")) or ""
+                            if delta:
+                                collected_content.append(delta)
+                        except (json.JSONDecodeError, KeyError, IndexError):
+                            pass
+                else:
+                    continue
+                if line == "data: [DONE]":
+                    break
+        finally:
+            response.close()
+
+        content = "".join(collected_content)
+        if not content.strip():
+            raise ValueError("OpenClaw gateway returned empty streaming content")
+        return content
 
     def _call_openai_compatible_chat(
         self,
@@ -1438,11 +1539,13 @@ class OpenClawGatewayAdapter:
         if provider_config.api != "openai-completions":
             raise ValueError(f"Unsupported OpenClaw provider api: {provider_config.api}")
 
+        settings = get_settings()
         payload = {
             "model": provider_model.id,
             "messages": messages,
             "max_tokens": min(provider_model.maxTokens or 2048, 2048),
             "temperature": 0.55,
+            "stream": True,
         }
         request = Request(
             f"{provider_config.baseUrl.rstrip('/')}/chat/completions",
@@ -1453,14 +1556,11 @@ class OpenClawGatewayAdapter:
             },
             method="POST",
         )
-        try:
-            with urlopen(request, timeout=get_settings().openclaw_gateway_timeout_seconds) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-        except HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="ignore")
-            raise ValueError(f"OpenClaw model request failed: {exc.code} {detail}") from exc
-
-        return self._extract_chat_content(payload)
+        return self._stream_with_heartbeat(
+            request,
+            max_idle_seconds=settings.openclaw_gateway_max_idle_seconds,
+            max_total_seconds=settings.openclaw_gateway_max_total_seconds,
+        )
 
     def _extract_chat_content(self, payload: dict[str, Any]) -> str:
         content = (((payload.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
@@ -1796,6 +1896,7 @@ class OpenClawDialogueService:
         conversation_history: str | None,
         candidate_employee_ids: list[str],
         allow_current_employee: bool = False,
+        topic_id: str | None = None,
     ) -> OpenClawSemanticHandoffResult:
         return self._gateway_adapter.infer_visible_handoff_targets(
             employee_id=employee_id,
@@ -1805,6 +1906,7 @@ class OpenClawDialogueService:
             conversation_history=conversation_history,
             candidate_employee_ids=candidate_employee_ids,
             allow_current_employee=allow_current_employee,
+            topic_id=topic_id,
         )
 
     def infer_repeat_recall_targets(

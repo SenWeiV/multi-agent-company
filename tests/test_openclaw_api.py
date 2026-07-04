@@ -25,9 +25,9 @@ def test_openclaw_agent_config_compiles_model_identity_and_soul() -> None:
     assert response.status_code == 200
     payload = response.json()
     assert payload["employee_id"] == "chief-of-staff"
-    assert payload["primary_model_ref"] == "bailian/kimi-k2.5"
-    assert payload["provider_name"] == "bailian"
-    assert payload["model_id"] == "kimi-k2.5"
+    assert payload["primary_model_ref"] == "deepseek/deepseek-v4-pro"
+    assert payload["provider_name"] == "deepseek"
+    assert payload["model_id"] == "deepseek-v4-pro"
     assert "One-Person Company" in payload["identity_profile"]["identity"]
     assert payload["identity_profile"]["soul"]
     assert "Studio Producer" in payload["source_persona_roles"]

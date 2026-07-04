@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
+from app.core.config import get_settings
 from app.orchestration.convergence_detector import ConvergenceDetector
 from app.orchestration.models import (
     DiscussionPlan,
@@ -13,6 +14,9 @@ from app.orchestration.models import (
 )
 from app.orchestration.plan_parser import parse_phase_signals, strip_phase_protocol_lines
 from app.orchestration.relationship_resolver import RelationshipResolver
+
+if TYPE_CHECKING:
+    from app.orchestration.cancellation import CancellationToken
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +37,8 @@ class PhaseOrchestrator:
         relationship_resolver: RelationshipResolver | None = None,
         convergence_detector: ConvergenceDetector | None = None,
         quick_ack_fn: Callable[[str, str], str | None] | None = None,
+        cancellation_token: CancellationToken | None = None,
+        drain_opinions_fn: Callable[[], list[tuple[str, str]]] | None = None,
     ) -> None:
         self._plan = plan
         self._global_turn_limit = global_turn_limit
@@ -46,6 +52,8 @@ class PhaseOrchestrator:
         self._relationship_resolver = relationship_resolver
         self._convergence_detector = convergence_detector
         self._quick_ack_fn = quick_ack_fn
+        self._cancellation_token = cancellation_token
+        self._drain_opinions_fn = drain_opinions_fn
 
         self.reply_count = 0
         self.reply_errors: list[str] = []
@@ -56,10 +64,21 @@ class PhaseOrchestrator:
         if self._emit_trace_event is not None:
             self._emit_trace_event(event_type, message, metadata)
 
+    def _is_cancelled(self) -> bool:
+        return self._cancellation_token is not None and self._cancellation_token.is_cancelled
+
     def run(self) -> dict[str, Any]:
         logger.info("PhaseOrchestrator.run() starting with %d phases", len(self._plan.phases))
         self._enforce_summary_phase_constraints()
         for phase in self._plan.phases:
+            if self._is_cancelled():
+                logger.info("PhaseOrchestrator cancelled before phase %s", phase.phase_id)
+                self._emit(
+                    "orchestrator_cancelled",
+                    f"Phase discussion cancelled before phase {phase.phase_id}",
+                    {"phase_id": phase.phase_id, "reason": self._cancellation_token.cancel_reason or "unknown"},
+                )
+                break
             if self._visible_turn_count >= self._global_turn_limit:
                 break
             if phase.lead_id not in self._valid_employee_ids:
@@ -78,6 +97,7 @@ class PhaseOrchestrator:
         return {
             "reply_count": self.reply_count,
             "reply_errors": self.reply_errors,
+            "cancelled": self._is_cancelled(),
         }
 
     def _enforce_summary_phase_constraints(self) -> None:
@@ -115,8 +135,25 @@ class PhaseOrchestrator:
         convergence_hint_active = False
 
         while phase.turns_used < phase.max_turns:
+            if self._is_cancelled():
+                logger.info("Phase %s cancelled at turn %d", phase.phase_id, phase.turns_used)
+                self._emit(
+                    "phase_cancelled",
+                    f"Phase {phase.phase_id} cancelled at turn {phase.turns_used}",
+                    {"phase_id": phase.phase_id, "turns_used": str(phase.turns_used)},
+                )
+                break
             if self._visible_turn_count >= self._global_turn_limit:
                 break
+
+            # Drain user opinions and handle speaker override
+            opinions = self._drain_opinions(phase)
+            opinion_context_extra = ""
+            if opinions:
+                opinion_lines = []
+                for target_id, text in opinions:
+                    opinion_lines.append(f"- (指定给 {target_id}): {text}")
+                opinion_context_extra = "\n\n【用户补充意见】\n" + "\n".join(opinion_lines)
 
             speaker_id = self._select_next_speaker(
                 phase, turn_records, participant_spoken
@@ -134,6 +171,8 @@ class PhaseOrchestrator:
                 phase, speaker_id, role, turn_records, prior_context,
                 convergence_hint=convergence_hint_active and speaker_id == phase.lead_id,
             )
+            if opinion_context_extra:
+                phase_context += opinion_context_extra
 
             if self._quick_ack_fn is not None:
                 ack_text = self._quick_ack_fn(speaker_id, phase.title or phase.phase_id)
@@ -186,8 +225,10 @@ class PhaseOrchestrator:
             )
 
             signal = parse_phase_signals(result.reply_text)
+            # Also check the pre-parsed phase_complete from structured reply parser
+            is_phase_complete = signal.phase_complete or getattr(result, "phase_complete", False)
 
-            if signal.phase_complete and speaker_id == phase.lead_id:
+            if is_phase_complete and speaker_id == phase.lead_id:
                 phase.status = PhaseStatus.COMPLETED
                 self._phase_summaries.append(
                     self._summarize_phase(phase, turn_records)
@@ -229,6 +270,69 @@ class PhaseOrchestrator:
                     return
                 elif conv_signal.recommendation == "suggest_wrap_up":
                     convergence_hint_active = True
+
+        # --- Extension mode: lead didn't declare PHASE_COMPLETE, allow extra turns ---
+        if not completed_by_signal and not self._is_cancelled():
+            extension_budget = get_settings().feishu_phase_turn_extension_budget
+            if extension_budget > 0 and self._visible_turn_count < self._global_turn_limit:
+                self._emit(
+                    "phase_extension_started",
+                    f"Phase {phase.phase_id} entering extension mode (budget={extension_budget})",
+                    {"phase_id": phase.phase_id, "extension_budget": str(extension_budget)},
+                )
+                extension_used = 0
+                while extension_used < extension_budget:
+                    if self._is_cancelled() or self._visible_turn_count >= self._global_turn_limit:
+                        break
+
+                    opinions = self._drain_opinions(phase)
+                    opinion_context_extra = ""
+                    if opinions:
+                        opinion_lines = [f"- (指定给 {tid}): {txt}" for tid, txt in opinions]
+                        opinion_context_extra = "\n\n【用户补充意见】\n" + "\n".join(opinion_lines)
+
+                    speaker_id = phase.lead_id
+                    phase_context = self._build_phase_turn_context(
+                        phase, speaker_id, DiscussionRole.LEAD, turn_records, prior_context,
+                    )
+                    phase_context += (
+                        "\n\n=== 延长模式 ===\n"
+                        "你的阶段目标尚未完成。请继续工作，完成后声明 PHASE_COMPLETE: yes。"
+                    )
+                    if opinion_context_extra:
+                        phase_context += opinion_context_extra
+
+                    result = self._generate_reply(employee_id=speaker_id, phase_context=phase_context)
+                    visible_text = strip_phase_protocol_lines(result.reply_text)
+
+                    send_result = self._send_message(employee_id=speaker_id, text=visible_text)
+                    if getattr(send_result, "status", "sent") in {"sent", "deduplicated"}:
+                        self.reply_count += 1
+                    else:
+                        self.reply_errors.append(getattr(send_result, "error_detail", None) or "send failed")
+
+                    turn_records.append(PhaseTurnRecord(speaker_id=speaker_id, role=DiscussionRole.LEAD, reply_text=visible_text))
+                    phase.turns_used += 1
+                    self._visible_turn_count += 1
+                    extension_used += 1
+
+                    self._emit(
+                        "phase_extension_turn",
+                        f"{speaker_id} spoke in extension (turn {phase.turns_used})",
+                        {"phase_id": phase.phase_id, "turn_number": str(phase.turns_used), "extension_turn": str(extension_used)},
+                    )
+
+                    signal = parse_phase_signals(result.reply_text)
+                    if signal.phase_complete or getattr(result, "phase_complete", False):
+                        completed_by_signal = True
+                        break
+
+                    # In extension mode, convergence force_complete is downgraded to suggest_wrap_up
+                    if self._convergence_detector is not None:
+                        conv_signal = self._convergence_detector.evaluate(turn_records, phase)
+                        if conv_signal.recommendation == "force_complete":
+                            # Inject convergence hint instead of forcing
+                            prior_context += "\n\n=== 收敛提示 ===\n系统检测到讨论已趋于收敛，请尽快完成并声明 PHASE_COMPLETE: yes。"
 
         phase.status = PhaseStatus.COMPLETED
         self._phase_summaries.append(self._summarize_phase(phase, turn_records))
@@ -322,7 +426,8 @@ class PhaseOrchestrator:
                 parts.append(
                     f"你是本阶段的主持人（lead）。阶段目标：{phase.title}。\n"
                     f"参与者：{participant_names or 'none'}。\n"
-                    f"你可以用 DISCUSS_WITH: employee-id | reason 邀请特定同事讨论。\n"
+                    f"重要：参与者会自动轮到发言，不需要你主动发送消息或调用工具联系他们。你只需输出你自己的分析内容。\n"
+                    f"你可以用 DISCUSS_WITH: employee-id | reason 指定下一个发言人。\n"
                     f"当阶段目标达成时，追加 PHASE_COMPLETE: yes。\n"
                     f"阶段最大轮数：{phase.max_turns}，当前轮数：{phase.turns_used}。"
                 )
@@ -358,8 +463,6 @@ class PhaseOrchestrator:
 
     def _maybe_auto_summary(self) -> None:
         if not self._source_employee_id:
-            return
-        if self._visible_turn_count >= self._global_turn_limit:
             return
         if self._source_employee_id not in self._valid_employee_ids:
             return
@@ -398,3 +501,23 @@ class PhaseOrchestrator:
             f"Lead: {phase.lead_id}, Turns: {phase.turns_used}\n"
             f"Final: {last_reply[:500]}"
         )
+
+    def _drain_opinions(self, phase: DiscussionPhase) -> list[tuple[str, str]]:
+        """Drain pending user opinions. If any target a specific agent in this phase, override next speaker."""
+        if self._drain_opinions_fn is None:
+            return []
+        opinions = self._drain_opinions_fn()
+        if not opinions:
+            return []
+
+        logger.info("Phase %s: drained %d user opinion(s)", phase.phase_id, len(opinions))
+
+        # Find the first opinion that targets a specific agent in this phase and set as next speaker
+        phase_agent_ids = {phase.lead_id} | {p.employee_id for p in phase.participants}
+        for target_id, _text in opinions:
+            if target_id != "*" and target_id in phase_agent_ids:
+                phase._next_speaker_override = target_id  # type: ignore[attr-defined]
+                logger.info("Phase %s: user opinion targets %s, overriding next speaker", phase.phase_id, target_id)
+                break
+
+        return opinions

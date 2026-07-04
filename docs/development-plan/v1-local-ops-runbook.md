@@ -253,7 +253,7 @@ docker compose restart minio app-dev
 需要统一纳入轮换范围的 key：
 
 - `OPENCLAW_GATEWAY_TOKEN`
-- `OPENCLAW_BAILIAN_API_KEY`
+- `DEEPSEEK_API_KEY`
 - `FEISHU_BOT_APPS_JSON` 中每个 bot 的 `app_secret`
 - 如后续外放，再补 `MINIO` 与外部数据库访问凭证
 

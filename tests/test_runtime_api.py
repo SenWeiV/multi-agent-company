@@ -111,7 +111,7 @@ def test_runtime_executes_nodes_via_openclaw_gateway(monkeypatch) -> None:
             return OpenClawChatResult(
                 employee_id=kwargs["employee_id"],
                 openclaw_agent_id=f"opc-{kwargs['employee_id']}",
-                model_ref="bailian/kimi-k2.5",
+                model_ref="deepseek/deepseek-v4-pro",
                 reply_text=f"{kwargs['employee_id']} runtime output",
                 strategy="test_gateway",
                 session_key=f"agent:{kwargs['employee_id']}:runtime:test",

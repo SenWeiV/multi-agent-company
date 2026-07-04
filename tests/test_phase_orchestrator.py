@@ -57,6 +57,7 @@ def _make_generate_reply(
         result.model_ref = "test"
         result.session_key = f"session:{employee_id}"
         result.error_detail = None
+        result.phase_complete = None
         return result
 
     mock = MagicMock(side_effect=_generate)
@@ -241,7 +242,7 @@ def test_phase_max_turns_forces_completion() -> None:
     )
     gen = _make_generate_reply(
         {
-            "opc-product-lead": ["Keep going."] * 5,
+            "opc-product-lead": ["Keep going."] * 30,
             "opc-research-lead": ["More."] * 5,
         }
     )
@@ -249,7 +250,28 @@ def test_phase_max_turns_forces_completion() -> None:
     orch.run()
 
     assert plan.phases[0].status == PhaseStatus.COMPLETED
-    assert gen.call_count <= 2
+    # 2 initial turns + up to 5 extension turns (lead only, no PHASE_COMPLETE declared)
+    assert gen.call_count == 7
+
+
+def test_extension_stops_on_phase_complete() -> None:
+    """Lead declares PHASE_COMPLETE during extension — exits immediately."""
+    plan = _make_plan(
+        [_phase("p1", "opc-product-lead", ["opc-research-lead"], max_turns=2)]
+    )
+    # After 2 initial turns, extension starts. Lead says PHASE_COMPLETE on 2nd extension turn.
+    gen = _make_generate_reply(
+        {
+            "opc-product-lead": ["Keep going.", "Still working.", "Done.\nPHASE_COMPLETE: yes"],
+            "opc-research-lead": ["Ok."],
+        }
+    )
+    orch = _build_orchestrator(plan, gen)
+    orch.run()
+
+    assert plan.phases[0].status == PhaseStatus.COMPLETED
+    # 2 initial + 2 extension (lead declares complete on 2nd extension turn)
+    assert gen.call_count == 4
 
 
 def test_global_turn_limit_stops_all() -> None:

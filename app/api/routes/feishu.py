@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
 from datetime import datetime
 
 from fastapi import APIRouter, HTTPException, Request
@@ -9,14 +12,30 @@ from app.feishu.models import FeishuSendMessageRequest
 from app.feishu.services import get_feishu_surface_adapter_service
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 @router.post("/events")
 async def receive_feishu_events(request: Request):
     raw_body = await request.body()
     headers = dict(request.headers.items())
+
+    # Handle challenge synchronously (must return immediately)
     try:
-        result = get_feishu_surface_adapter_service().handle_callback(raw_body, headers)
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if payload.get("type") == "url_verification":
+        return {"challenge": payload.get("challenge")}
+
+    # Run the full message processing in a background thread to avoid
+    # blocking the event loop during phase discussions (which can take minutes).
+    # This allows /reset and /end webhooks to be processed concurrently.
+    try:
+        result = await asyncio.to_thread(
+            get_feishu_surface_adapter_service().handle_callback, raw_body, headers
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
